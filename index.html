@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Face Attendance</title>
+<style>
+  body{font:16px system-ui,sans-serif;margin:0;background:#f3f4f6;color:#111}
+  main{max-width:480px;margin:auto;padding:12px}
+  h1{font-size:20px;text-align:center}h2{font-size:17px}
+  .box{position:relative;background:#222;border-radius:10px;overflow:hidden;min-height:220px}
+  video,canvas{width:100%;display:block}canvas{position:absolute;inset:0;height:100%}
+  input,button,select{width:100%;box-sizing:border-box;padding:13px;margin:5px 0;font-size:16px;border-radius:8px;border:1px solid #ccc}
+  button{border:0;color:#fff;background:#2563eb}button.green{background:#15803d}button.grey{background:#6b7280}
+  .row{display:flex;gap:8px}
+  table{width:100%;border-collapse:collapse;background:#fff}td{padding:8px;border-bottom:1px solid #eee}
+  td button{width:auto;padding:6px 10px;margin:0}
+  #message{font-weight:600;text-align:center}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <h1>Face Attendance</h1>
+  <p id="message">Enter the PIN to open.</p>
+  <form id="login">
+    <input id="pin" type="password" inputmode="numeric" placeholder="PIN" required>
+    <button>Open</button>
+  </form>
+  <div id="app" hidden>
+    <div class="box"><video id="video" playsinline muted></video><canvas id="overlay"></canvas></div>
+    <select id="cameras"></select>
+    <div class="row">
+      <button id="start" class="green">Start attendance</button>
+      <button id="stop" class="grey">Stop</button>
+    </div>
+    <input id="name" maxlength="40" placeholder="Person's name">
+    <button id="enroll">Enroll</button>
+    <h2>Present today: <span id="count">0</span></h2>
+    <table id="today"></table>
+    <h2>Registered people</h2>
+    <table id="people"></table>
+  </div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
+<script>
+const API = "https://script.google.com/macros/s/AKfycbxwqKuTtSs5pSkDUBF9dnZpffEensrcxsQIuifGxKjkI5c1-S2a3WJmiJ3rEIK2AGaD/exec";
+const MODELS = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/";
+const THRESHOLD = 0.5;  // lower = stricter
+const SAMPLES = 8, CONFIRM = 3;
+const $ = id => document.getElementById(id);
+const say = text => $("message").textContent = text;
+const pad = n => String(n).padStart(2, "0");
+const today = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+let pin = "", people = [], present = [], mode = "idle", samples = [], enrolling = "", streak = {}, lastSample = 0;
+let pending = JSON.parse(localStorage.getItem("pending") || "[]");  // marks not yet in the Sheet
+
+async function api(action, data = {}) {
+  const r = await fetch(API, {method: "POST", body: JSON.stringify({pin, action, date: today(), ...data})});
+  const reply = await r.json();
+  if (!reply.ok) throw new Error(reply.error);
+  return reply;
+}
+
+async function load() {
+  const data = await api("load");
+  people = data.people;
+  present = data.today.concat(pending.filter(p => p.date === today() && !data.today.some(t => t.name === p.name)));
+  draw();
+}
+
+function row(cells) {
+  const tr = document.createElement("tr");
+  for (const c of cells) {
+    const td = document.createElement("td");
+    td.append(c);
+    tr.append(td);
+  }
+  return tr;
+}
+
+function draw() {
+  $("count").textContent = present.length;
+  $("today").replaceChildren(...present.slice().reverse().map(p => row([p.name, p.time])));
+  $("people").replaceChildren(...people.map(p => {
+    const b = document.createElement("button");
+    b.textContent = "Remove";
+    b.className = "grey";
+    b.onclick = () => confirm(`Remove ${p.name}?`) && run(async () => {
+      await api("remove", {name: p.name});
+      await load();
+      say(`Removed ${p.name}.`);
+    });
+    return row([p.name, b]);
+  }));
+}
+
+async function run(task) {
+  try { await task(); } catch (e) { say(e.message || "Something went wrong."); }
+}
+
+async function openCamera(deviceId) {
+  if ($("video").srcObject) $("video").srcObject.getTracks().forEach(t => t.stop());
+  const video = deviceId ? {deviceId: {exact: deviceId}} : {facingMode: "user"};
+  $("video").srcObject = await navigator.mediaDevices.getUserMedia({video, audio: false});
+  await $("video").play();
+  const list = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
+  const current = $("video").srcObject.getVideoTracks()[0].getSettings().deviceId;
+  $("cameras").replaceChildren(...list.map((d, i) => new Option(d.label || `Camera ${i + 1}`, d.deviceId, false, d.deviceId === current)));
+}
+
+$("login").onsubmit = e => {
+  e.preventDefault();
+  run(async () => {
+    pin = $("pin").value;
+    say("Opening...");
+    await load();
+    say("Loading face models (first time takes a little longer)...");
+    await Promise.all([faceapi.nets.tinyFaceDetector, faceapi.nets.faceLandmark68TinyNet, faceapi.nets.faceRecognitionNet]
+      .map(n => n.loadFromUri(MODELS)));
+    await openCamera();
+    $("login").hidden = true;
+    $("app").hidden = false;
+    say("Ready.");
+    loop();
+    flush();
+  });
+};
+
+$("cameras").onchange = () => run(() => openCamera($("cameras").value));
+
+$("start").onclick = () => run(async () => {
+  await load();
+  if (!people.length) return say("Enroll at least one person first.");
+  mode = "attendance";
+  streak = {};
+  say("Attendance is running.");
+});
+
+$("stop").onclick = () => { mode = "idle"; say("Stopped."); };
+
+$("enroll").onclick = () => {
+  enrolling = $("name").value.trim().replace(/\s+/g, " ");
+  if (!enrolling) return say("Type a name first.");
+  mode = "enroll";
+  samples = [];
+  say(`Enrolling ${enrolling}: look at the camera and turn your head slightly.`);
+};
+
+function identify(vec) {
+  let best = null, distance = Infinity;
+  for (const p of people) {
+    const d = Math.min(...p.samples.map(s => faceapi.euclideanDistance(s, vec)));
+    if (d < distance) { best = p.name; distance = d; }
+  }
+  return distance <= THRESHOLD ? {name: best, distance} : {name: null, distance};
+}
+
+function mark(name, distance) {
+  if (present.some(p => p.name === name)) return;
+  const d = new Date();
+  const entry = {name, date: today(d), time: `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`, score: (1 - distance).toFixed(2)};
+  present.push(entry);
+  pending.push(entry);
+  localStorage.setItem("pending", JSON.stringify(pending));
+  navigator.vibrate?.(150);
+  say(`Present: ${name}`);
+  draw();
+  flush();
+}
+
+let flushing = false;
+async function flush() {
+  if (flushing || !pin) return;
+  flushing = true;
+  try {
+    while (pending.length) {
+      await api("mark", pending[0]);
+      pending.shift();
+      localStorage.setItem("pending", JSON.stringify(pending));
+    }
+  } catch (e) { say("Not saved to the Sheet yet. Will retry."); }
+  flushing = false;
+}
+setInterval(flush, 20000);
+
+async function step() {
+  const video = $("video"), canvas = $("overlay");
+  const found = await faceapi.detectAllFaces(video, new faceapi.TinyFaceDetectorOptions({inputSize: 320, scoreThreshold: 0.5}))
+    .withFaceLandmarks(true).withFaceDescriptors();
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  const ctx = canvas.getContext("2d");
+  ctx.lineWidth = 3;
+  ctx.font = "22px sans-serif";
+  const seen = new Set();
+  for (const face of found) {
+    const b = face.detection.box;
+    let color = "#facc15", text = "";
+    if (mode === "attendance") {
+      const {name, distance} = identify(face.descriptor);
+      if (!name) { color = "#ef4444"; text = "Unknown"; }
+      else {
+        seen.add(name);
+        streak[name] = (streak[name] || 0) + 1;
+        if (streak[name] === CONFIRM) mark(name, distance);
+        if (streak[name] >= CONFIRM) color = "#22c55e";
+        text = name;
+      }
+    }
+    ctx.strokeStyle = ctx.fillStyle = color;
+    ctx.strokeRect(b.x, b.y, b.width, b.height);
+    ctx.fillText(text, b.x, Math.max(b.y - 6, 22));
+  }
+  for (const name in streak) if (!seen.has(name)) delete streak[name];
+
+  if (mode !== "enroll") return;
+  if (found.length !== 1 || found[0].detection.box.width < 80) return say(`One face only, move closer (${samples.length}/${SAMPLES}).`);
+  if (Date.now() - lastSample < 400) return;
+  lastSample = Date.now();
+  samples.push(Array.from(found[0].descriptor, v => Math.round(v * 10000) / 10000));
+  say(`Enrolling ${enrolling}: ${samples.length}/${SAMPLES}`);
+  if (samples.length >= SAMPLES) {
+    mode = "idle";
+    say("Saving...");
+    await api("enroll", {name: enrolling, samples});
+    await load();
+    say(`Saved ${enrolling}.`);
+    $("name").value = "";
+  }
+}
+
+async function loop() {
+  await run(step);
+  setTimeout(loop, 100);
+}
+</script>
+</body>
+</html>
